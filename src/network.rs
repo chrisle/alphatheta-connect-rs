@@ -171,12 +171,16 @@ struct Inner {
 pub async fn bring_online(config: Option<NetworkConfig>) -> Result<ProlinkNetwork> {
     let config = config.unwrap_or_default();
 
+    // With an interface configured up front the sockets are pinned to it, so
+    // everything leaves from the address the announcer will claim (see
+    // `UdpFeed::bind_on`). After `autoconfig_from_peers` they stay unpinned.
+    let pin = config.iface.as_ref();
     // Socket used to listen for devices on the network
-    let announce_feed = Arc::new(UdpFeed::bind(ANNOUNCE_PORT).await?);
+    let announce_feed = Arc::new(UdpFeed::bind_on(ANNOUNCE_PORT, pin).await?);
     // Socket used to listen for beat timing information
-    let beat_feed = Arc::new(UdpFeed::bind(BEAT_PORT).await?);
+    let beat_feed = Arc::new(UdpFeed::bind_on(BEAT_PORT, pin).await?);
     // Socket used to listen for status packets
-    let status_feed = Arc::new(UdpFeed::bind(STATUS_PORT).await?);
+    let status_feed = Arc::new(UdpFeed::bind_on(STATUS_PORT, pin).await?);
 
     // Enable broadcast so the announcer can reach the whole subnet before any
     // devices have been discovered.

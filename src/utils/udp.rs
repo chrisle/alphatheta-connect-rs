@@ -14,6 +14,7 @@ use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 
 use crate::emitter::Emitter;
+use crate::utils::InterfaceInfo;
 use crate::Result;
 
 /// One received datagram. Cheap to clone: the payload is shared.
@@ -54,13 +55,38 @@ impl UdpFeed {
     /// `dgram.createSocket({type: 'udp4', reuseAddr: true})`, and start
     /// reading.
     pub async fn bind(port: u16) -> Result<Self> {
-        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port));
+        Self::bind_on(port, None).await
+    }
+
+    /// [`bind`](Self::bind), pinned to one interface when `iface` names it:
+    /// datagrams leave by that interface from its address, and only what
+    /// arrives on it is read.
+    ///
+    /// Without the pin a host with two interfaces on the player's subnet
+    /// sends from whichever one holds the default route, which may not be
+    /// the address the announcer claimed — and a CDJ-3000 ignores commands
+    /// from an address other than the announced one.
+    ///
+    /// Pinned by interface rather than by binding its address because on
+    /// macOS and Linux a socket bound to one address hears no broadcasts,
+    /// and the keep-alives are broadcasts. Windows delivers broadcasts to
+    /// such a socket and has no interface pin, so there the address is
+    /// bound instead.
+    pub async fn bind_on(port: u16, iface: Option<&InterfaceInfo>) -> Result<Self> {
+        let bind_to = match iface {
+            Some(iface) if cfg!(windows) => iface.address,
+            _ => Ipv4Addr::UNSPECIFIED,
+        };
+        let addr = SocketAddr::V4(SocketAddrV4::new(bind_to, port));
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         socket.set_reuse_address(true)?;
         #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
         socket.set_reuse_port(true)?;
         socket.set_nonblocking(true)?;
         socket.bind(&addr.into())?;
+        if let Some(iface) = iface {
+            pin_to_interface(&socket, &iface.name)?;
+        }
         let socket = UdpSocket::from_std(socket.into())?;
         Ok(Self::from_socket(socket))
     }
@@ -120,6 +146,30 @@ impl UdpFeed {
     pub fn close(&self) {
         self.reader.abort();
     }
+}
+
+/// `IP_BOUND_IF`, which takes the interface's index.
+#[cfg(target_vendor = "apple")]
+fn pin_to_interface(socket: &Socket, name: &str) -> Result<()> {
+    let index = if_addrs::get_if_addrs()?
+        .into_iter()
+        .find(|i| i.name == name)
+        .and_then(|i| i.index)
+        .and_then(std::num::NonZeroU32::new)
+        .ok_or_else(|| crate::Error::State(format!("no network interface called {name}")))?;
+    Ok(socket.bind_device_by_index_v4(Some(index))?)
+}
+
+/// `SO_BINDTODEVICE`, the same by name.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn pin_to_interface(socket: &Socket, name: &str) -> Result<()> {
+    Ok(socket.bind_device(Some(name.as_bytes()))?)
+}
+
+/// Bound to the interface's address instead, in [`UdpFeed::bind_on`].
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+fn pin_to_interface(_socket: &Socket, _name: &str) -> Result<()> {
+    Ok(())
 }
 
 impl Drop for UdpFeed {
