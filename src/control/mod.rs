@@ -68,7 +68,10 @@ impl Control {
         Ok(())
     }
 
-    async fn transport(&self, device: &Device, op: u8, press: bool) -> Result<()> {
+    /// Send one Stagehand transport packet (0x07) carrying `op` with the
+    /// press / release flag, for opcodes the named methods below do not
+    /// cover. The known opcodes are documented on [`make_stagehand_transport_packet`].
+    pub async fn transport(&self, device: &Device, op: u8, press: bool) -> Result<()> {
         let host = device_snapshot(&self.host_device);
         let p = make_stagehand_transport_packet(&host, op, press, self.correlation_byte);
         self.beat_feed.send_to(&p, device.ip, BEAT_PORT).await?;
