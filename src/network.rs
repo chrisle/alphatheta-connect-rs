@@ -526,6 +526,14 @@ impl ProlinkNetwork {
         self.connection().map(|c| c.control.clone())
     }
 
+    /// The socket bound to the status port (50002), for sending commands a
+    /// player only honours from that port — the Load Track command, which a
+    /// CDJ-3000 ignores when it arrives from an ephemeral port. Incoming
+    /// datagrams keep flowing to the [`StatusEmitter`]; this is for sending.
+    pub fn status_feed(&self) -> Arc<UdpFeed> {
+        Arc::clone(&self.inner.status_feed)
+    }
+
     /// Get the [`Database`] service. This service is used to retrieve
     /// metadata and listings from devices on the network, automatically
     /// choosing the best strategy to access the data.
