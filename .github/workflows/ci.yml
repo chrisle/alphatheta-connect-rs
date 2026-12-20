@@ -13,34 +13,16 @@ concurrency:
 jobs:
   check:
     name: fmt, clippy, test
-    runs-on: [self-hosted, linux]
+    runs-on: ubuntu-latest
     timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@v4
 
-      # The arc hosts carry whatever was installed by hand; the workflow is the
-      # record of what a build needs. rustup lives under ~/.cargo, which a
-      # non-interactive runner shell does not have on PATH.
       - name: Ensure Rust toolchain
         run: |
-          set -euo pipefail
-          if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-          fi
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.cargo/bin:$PATH"
-          # Several jobs share this host's ~/.cargo and ~/.rustup, so never let
-          # rustup rewrite its own binary or the proxies underneath a running job:
-          # no self-update, and no install at all when stable is already usable.
-          rustup set auto-self-update disable >/dev/null 2>&1 || true
-          if ! rustup run stable cargo fmt --version >/dev/null 2>&1 \
-             || ! rustup run stable cargo clippy --version >/dev/null 2>&1; then
-            rustup toolchain install stable --profile minimal --component rustfmt,clippy
-          fi
-          rustup default stable >/dev/null
-          rustc --version
-          cargo --version
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
 
       # SQLCipher is built from source with a vendored OpenSSL, so the host
       # needs a C toolchain and perl. libpcap-dev is only needed for the
