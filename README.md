@@ -22,7 +22,9 @@ Alternative implementations of the Prolink protocol:
   (`passive` feature). See [docs/ALL_IN_ONE_UNITS.md](docs/ALL_IN_ONE_UNITS.md).
 - **Pioneer Stagehand connection mode** — join as a virtual Stagehand iPad
   device for mixer fader/EQ/VU telemetry and remote control of CDJs. See
-  [docs/STAGEHAND.md](docs/STAGEHAND.md).
+  [docs/STAGEHAND.md](docs/STAGEHAND.md). A `Remote` drives players (play,
+  pause, keys, Load Track) and, with the `remote` feature, serves a REST API
+  and switches the booth's Hue power. See [docs/REMOTE.md](docs/REMOTE.md).
 - **OneLibrary support** — rekordbox 7's `exportLibrary.db` (SQLCipher) with
   tracks, playlists, cues, hot cue banks, MyTags and history.
 - **6-channel on-air support** — CDJ-3000 / DJM-V10 rigs. See
@@ -31,7 +33,9 @@ Alternative implementations of the Prolink protocol:
   the connected media (MP3, M4A, FLAC, AIFF).
 - **Extended ANLZ support** — beat grids, cues with colours and comments
   (PCO2), song structure (PSSI), every waveform format (PWAV…PWV7), vocal
-  detection (PWVC). See [docs/EXTENDED_ANLZ.md](docs/EXTENDED_ANLZ.md).
+  detection (PWVC). See [docs/EXTENDED_ANLZ.md](docs/EXTENDED_ANLZ.md), and
+  [docs/USB_EXPORT.md](docs/USB_EXPORT.md) for complete USB format tables,
+  analysis paths, cue palettes, OneLibrary schema and reader limitations.
 - **CDJ-3000 absolute position tracking** (30 ms updates) and the full
   startup handshake. See [docs/ABSOLUTE_POSITION.md](docs/ABSOLUTE_POSITION.md)
   and [docs/FULL_STARTUP.md](docs/FULL_STARTUP.md).
@@ -42,7 +46,7 @@ Alternative implementations of the Prolink protocol:
 
 ```toml
 [dependencies]
-alphatheta-connect = "0.25"
+alphatheta-connect = "0.28"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -98,6 +102,7 @@ for a background callback, `once(pred)` to await one event.
 | --------- | ------------------------------------------------------------------------------------- |
 | `passive` | pcap capture for `bring_online_passive` (links libpcap: `libpcap-dev`, Npcap)         |
 | `cli`     | the `alphatheta-connect` demo binary                                                  |
+| `remote`  | the remote's REST server and Hue bridge client (`create_remote_server`, `Hue`)        |
 
 OneLibrary support builds SQLCipher from source with a vendored OpenSSL, so a C
 toolchain and `perl` are needed to build the crate.

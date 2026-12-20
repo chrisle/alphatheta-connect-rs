@@ -16,7 +16,8 @@ use crate::types::{shared_device, NetworkState, SharedDevice};
 use crate::utils::udp::UdpFeed;
 use crate::utils::{get_matching_interface, InterfaceInfo};
 use crate::virtualcdj::{
-    generate_stagehand_device_id, get_virtual_cdj, get_virtual_stagehand, Announcer, StagehandAnnouncer, StagehandHeartbeat,
+    get_virtual_cdj, get_virtual_stagehand, Announcer, StagehandAnnouncer, StagehandHeartbeat, STAGEHAND_DEVICE_ID,
+    STAGEHAND_MAX_DEVICE_ID, STAGEHAND_MIN_DEVICE_ID,
 };
 use crate::{Error, Result};
 
@@ -39,6 +40,10 @@ pub struct NetworkConfig {
     /// Filled in by [`ProlinkNetwork::autoconfig_from_peers`] when not given.
     pub iface: Option<InterfaceInfo>,
     /// The ID of the virtual CDJ or Stagehand device to pose as.
+    ///
+    /// A Stagehand must be 0x36 to 0x3f (54 to 63); it defaults to 0x3a, the
+    /// number the iPad app uses. Players take no other number from a
+    /// Stagehand.
     ///
     /// You will likely want to configure this to be > 6: if you choose an ID
     /// within the 1-6 range, no other CDJ may exist on the network using
@@ -188,8 +193,8 @@ pub async fn bring_online(config: Option<NetworkConfig>) -> Result<ProlinkNetwor
     let stagehand_mode = config.connect_method == ConnectMethod::Stagehand;
 
     let device_manager = DeviceManager::new(announce_feed.packets(), None);
-    let status_emitter = StatusEmitter::new(Arc::clone(&status_feed), stagehand_mode);
-    let position_emitter = PositionEmitter::new(&beat_feed, stagehand_mode);
+    let status_emitter = StatusEmitter::new(Arc::clone(&status_feed), stagehand_mode, Some(device_manager.clone()));
+    let position_emitter = PositionEmitter::new(&beat_feed, stagehand_mode, Some(device_manager.clone()));
 
     Ok(ProlinkNetwork::new(config, announce_feed, beat_feed, status_feed, device_manager, status_emitter, position_emitter))
 }
@@ -290,8 +295,8 @@ impl ProlinkNetwork {
     /// Wait for another device to show up on the network to determine which
     /// network interface to listen on.
     ///
-    /// Defaults the Virtual CDJ ID to 7 (or a random Stagehand ID in
-    /// Stagehand mode).
+    /// Defaults the Virtual CDJ ID to 7. In Stagehand mode a configured
+    /// device number is kept, and 0x3a used otherwise.
     pub async fn autoconfig_from_peers(&self) -> Result<()> {
         let mut rx = self.inner.device_manager.connected().subscribe();
 
@@ -315,8 +320,11 @@ impl ProlinkNetwork {
         })?;
 
         let mut config = self.inner.config.write().unwrap_or_else(|e| e.into_inner());
-        let default_id =
-            if config.connect_method == ConnectMethod::Stagehand { generate_stagehand_device_id() } else { DEFAULT_VCDJ_ID };
+        let default_id = if config.connect_method == ConnectMethod::Stagehand {
+            config.vcdj_id.unwrap_or(STAGEHAND_DEVICE_ID)
+        } else {
+            DEFAULT_VCDJ_ID
+        };
         config.vcdj_id = Some(default_id);
         config.iface = Some(iface);
         Ok(())
@@ -340,13 +348,16 @@ impl ProlinkNetwork {
         // holds a record for our IP ignores a re-claim under a different
         // number, so a disconnect/connect cycle must present the same
         // identity (see `get_stagehand_mac`).
-        let vcdj_id = config.vcdj_id.unwrap_or_else(|| {
-            if connect_method == ConnectMethod::Stagehand {
-                generate_stagehand_device_id()
-            } else {
-                DEFAULT_VCDJ_ID
-            }
+        let vcdj_id = config.vcdj_id.unwrap_or(if connect_method == ConnectMethod::Stagehand {
+            STAGEHAND_DEVICE_ID
+        } else {
+            DEFAULT_VCDJ_ID
         });
+        if connect_method == ConnectMethod::Stagehand && !(STAGEHAND_MIN_DEVICE_ID..=STAGEHAND_MAX_DEVICE_ID).contains(&vcdj_id) {
+            return Err(Error::State(format!(
+                "A Stagehand's device number must be {STAGEHAND_MIN_DEVICE_ID} to {STAGEHAND_MAX_DEVICE_ID}, got {vcdj_id}"
+            )));
+        }
         self.inner.config.write().unwrap_or_else(|e| e.into_inner()).vcdj_id = Some(vcdj_id);
         let vcdj_name =
             config.vcdj_name.clone().or_else(|| (connect_method == ConnectMethod::Stagehand).then(|| "Stagehand".to_string()));
@@ -417,7 +428,13 @@ impl ProlinkNetwork {
             Database::new(localdb.clone(), remotedb.clone(), self.inner.device_manager.clone(), Some(Arc::clone(&logger)));
 
         // Create controller service
-        let control = Control::new(Arc::clone(&self.inner.beat_feed), Arc::clone(&vcdj));
+        let control = Control::new(
+            Arc::clone(&self.inner.beat_feed),
+            Arc::clone(&vcdj),
+            Some(Arc::clone(&self.inner.status_feed)),
+            Some(&self.inner.status_emitter),
+            Some(self.inner.device_manager.clone()),
+        );
 
         *self.inner.state.write().unwrap_or_else(|e| e.into_inner()) = NetworkState::Connected;
         *self.inner.connection.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -440,6 +457,12 @@ impl ProlinkNetwork {
             conn.announcer.stop();
             if let Some(h) = &conn.heartbeat {
                 h.stop();
+            }
+
+            // Let go of the players we sent Stagehand keys to, before the
+            // sockets close.
+            if let Err(e) = conn.control.disconnect().await {
+                self.logger().debug(&format!("Stagehand disconnect failed: {e}"));
             }
 
             // Disconnect devices from the remote and local databases
@@ -576,6 +599,24 @@ impl ProlinkNetwork {
     }
 }
 
+/// A Stagehand network on ephemeral sockets: nothing binds the real Pro DJ
+/// Link ports. Give it an interface in TEST-NET-1 so the announcer's
+/// broadcasts have nowhere to go.
+#[cfg(test)]
+pub(crate) async fn test_stagehand_network(iface: InterfaceInfo) -> ProlinkNetwork {
+    let announce_feed = Arc::new(UdpFeed::bind(0).await.expect("bind announce"));
+    let beat_feed = Arc::new(UdpFeed::bind(0).await.expect("bind beat"));
+    let status_feed = Arc::new(UdpFeed::bind(0).await.expect("bind status"));
+
+    let config = NetworkConfig { iface: Some(iface), connect_method: ConnectMethod::Stagehand, ..NetworkConfig::default() };
+
+    let device_manager = DeviceManager::new(announce_feed.packets(), None);
+    let status_emitter = StatusEmitter::new(Arc::clone(&status_feed), true, Some(device_manager.clone()));
+    let position_emitter = PositionEmitter::new(&beat_feed, true, Some(device_manager.clone()));
+
+    ProlinkNetwork::new(config, announce_feed, beat_feed, status_feed, device_manager, status_emitter, position_emitter)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,21 +634,53 @@ mod tests {
         }
     }
 
-    /// A Stagehand network on ephemeral sockets: nothing binds the real Pro
-    /// DJ Link ports, and the interface sits in TEST-NET-1 so the announcer's
-    /// broadcasts have nowhere to go.
     async fn stagehand_network() -> ProlinkNetwork {
-        let announce_feed = Arc::new(UdpFeed::bind(0).await.expect("bind announce"));
-        let beat_feed = Arc::new(UdpFeed::bind(0).await.expect("bind beat"));
-        let status_feed = Arc::new(UdpFeed::bind(0).await.expect("bind status"));
+        test_stagehand_network(iface()).await
+    }
 
-        let config = NetworkConfig { iface: Some(iface()), connect_method: ConnectMethod::Stagehand, ..NetworkConfig::default() };
+    async fn stagehand_network_numbered(vcdj_id: u8) -> ProlinkNetwork {
+        let network = stagehand_network().await;
+        network.configure(NetworkConfigUpdate { vcdj_id: Some(vcdj_id), ..Default::default() });
+        network
+    }
 
-        let device_manager = DeviceManager::new(announce_feed.packets(), None);
-        let status_emitter = StatusEmitter::new(Arc::clone(&status_feed), true);
-        let position_emitter = PositionEmitter::new(&beat_feed, true);
+    #[tokio::test]
+    async fn announces_as_0x3a_unless_told_otherwise() {
+        let network = stagehand_network().await;
+        network.connect().await.expect("connect");
+        assert_eq!(device_snapshot(&network.virtual_device().unwrap()).id, 0x3a);
+        network.disconnect().await.unwrap();
+        network.close();
 
-        ProlinkNetwork::new(config, announce_feed, beat_feed, status_feed, device_manager, status_emitter, position_emitter)
+        let network = stagehand_network_numbered(0x37).await;
+        network.connect().await.expect("connect");
+        assert_eq!(device_snapshot(&network.virtual_device().unwrap()).id, 0x37);
+        network.disconnect().await.unwrap();
+        network.close();
+    }
+
+    #[tokio::test]
+    async fn refuses_a_device_number_no_player_takes_from_a_stagehand() {
+        for id in [141, 0x35, 0x40, 211] {
+            let network = stagehand_network_numbered(id).await;
+            let err = network.connect().await.unwrap_err();
+            assert!(err.to_string().contains("device number must be 54 to 63"), "{err}");
+            network.close();
+        }
+    }
+
+    #[tokio::test]
+    async fn lets_go_of_the_players_it_sent_keys_to_when_it_disconnects() {
+        let network = stagehand_network().await;
+        network.connect().await.expect("connect");
+        let control = network.control().unwrap();
+        // TEST-NET-1: nothing answers, nothing is disturbed.
+        let player = crate::types::Device::new("CDJ", 1, crate::types::DeviceType::Cdj, [0; 6], Ipv4Addr::new(192, 0, 2, 35));
+        let _ = control.transport(&player, 0x1a, true).await;
+        network.disconnect().await.unwrap();
+        // The service let go of the player: its next key connects afresh.
+        assert_eq!(control.connected_players(), 0);
+        network.close();
     }
 
     /// A CDJ-3000 keeps one record per peer IP and ignores a later claim from
@@ -633,6 +706,6 @@ mod tests {
         assert_eq!(first.mac_addr, get_stagehand_mac(&iface()));
         // ...and the chosen device number is kept in the config.
         assert_eq!(network.config().vcdj_id, Some(first.id));
-        assert!((141..=211).contains(&first.id));
+        assert_eq!(first.id, 0x3a);
     }
 }

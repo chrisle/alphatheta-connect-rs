@@ -15,5 +15,5 @@ pub type PassivePositionEmitter = PositionEmitter;
 
 /// Create a position emitter over the adapter's beat packets.
 pub fn passive_position_emitter(adapter: &PcapAdapter) -> PassivePositionEmitter {
-    PositionEmitter::from_packets(adapter.beat(), false)
+    PositionEmitter::from_packets(adapter.beat(), false, None)
 }

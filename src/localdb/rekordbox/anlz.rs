@@ -819,6 +819,24 @@ mod tests {
         }
     }
 
+    /// A PSSI with no phrase entries keeps its mood, bank and end beat.
+    #[test]
+    fn keeps_song_structure_metadata_when_there_are_no_entries() {
+        let f = file(&[pssi(2, 7, 512, &[])]);
+        let anlz = RekordboxAnlz::parse(&f).unwrap();
+        match &anlz.sections[0].body {
+            SectionBody::SongStructure { mood, end_beat, bank, entries, .. } => {
+                assert!(entries.is_empty());
+                let s = crate::localdb::rekordbox::anlz_parsers::make_song_structure(*mood, *bank, *end_beat, entries);
+                assert_eq!(s.mood, crate::types::Mood::Mid);
+                assert_eq!(s.bank, crate::types::Bank::Club1);
+                assert_eq!(s.end_beat, 512);
+                assert!(s.phrases.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn unknown_sections_are_kept_as_unknown() {
         let f = file(&[section(0x5858_5858, &[1, 2, 3])]);

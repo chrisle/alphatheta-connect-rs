@@ -21,7 +21,7 @@ fn finds_a_track_with_full_metadata() {
     assert_eq!(track.title, "Test Track");
     assert_eq!(track.mix_name.as_deref(), Some("Extended Mix"));
     assert_eq!(track.tempo, 128.0);
-    assert_eq!(track.duration, 300.0);
+    assert_eq!(track.duration, 300.0); // seconds, as stored
     assert_eq!(track.rating, 5);
     assert_eq!(track.track_number, Some(1));
     assert_eq!(track.disc_number, Some(1));

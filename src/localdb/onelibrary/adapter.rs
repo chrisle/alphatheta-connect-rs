@@ -110,8 +110,9 @@ impl OneLibraryAdapter {
         Track {
             id: col_u32(row, "content_id").unwrap_or(0),
             title: col_str(row, "title").unwrap_or_default(),
-            // ms to seconds
-            duration: col_i64(row, "length").filter(|l| *l != 0).map(|l| l as f64 / 1000.0).unwrap_or(0.0),
+            // rekordbox stores content.length in whole seconds, the same unit
+            // as the PDB's track duration
+            duration: col_i64(row, "length").map(|l| l as f64).unwrap_or(0.0),
             bitrate: col_u32(row, "bitrate"),
             tempo: col_i64(row, "bpmx100").filter(|b| *b != 0).map(|b| b as f64 / 100.0).unwrap_or(0.0),
             rating: col_u32(row, "rating").unwrap_or(0),

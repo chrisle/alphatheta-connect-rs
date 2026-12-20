@@ -10,6 +10,8 @@ use crate::devices::DeviceManager;
 use crate::logger::{noop_logger, SharedLogger};
 use crate::types::{device_snapshot, Device, DeviceType, SharedDevice};
 use crate::utils::udp::UdpFeed;
+use crate::virtualcdj::stagehand::encode_stagehand_number;
+use crate::Result;
 
 /// Cadence of the Stagehand unicast keep-alive, in milliseconds.
 ///
@@ -27,7 +29,7 @@ pub const STAGEHAND_HEARTBEAT_INTERVAL_MS: u64 = 250;
 /// frames, unicast frames carry a 19-byte name field (offsets 11..29) with
 /// the device type / model bytes beginning at offset 30. The name is ASCII,
 /// NUL padded.
-fn build_unicast_name(name: &str) -> [u8; 19] {
+pub(crate) fn build_unicast_name(name: &str) -> [u8; 19] {
     let mut field = [0u8; 19];
     for (dst, src) in field.iter_mut().zip(name.bytes()) {
         *dst = src;
@@ -38,32 +40,36 @@ fn build_unicast_name(name: &str) -> [u8; 19] {
 /// Build the Stagehand mixer keep-alive (`0x3a`, 40 bytes).
 ///
 /// Verified byte-for-byte against the real iOS Stagehand app unicasting to a
-/// DJM-A9 at 4 Hz (Phase 4/5 captures §4.14.2). The 10-byte trailer
-/// `21 02 00 fe 00 04 00 1c 00 00` is constant across every observed sample —
-/// byte 33 (`0xfe`) is a VCDJ sentinel, not our runtime device number, so no
-/// per-device bytes vary here.
-pub fn make_stagehand_mixer_heartbeat(vcdj: &Device) -> Vec<u8> {
+/// DJM-A9 at 4 Hz (Phase 4/5 captures §4.14.2). The trailer is `21 02 00 xx
+/// 00 04 00 1c 00 00` with `xx` at byte 33: the sender's device number,
+/// encoded (see [`encode_stagehand_number`]). The app's constant `0xfe`
+/// decodes to its own number `0x3a`.
+///
+/// Fails when the device number does not fit in seven bits.
+pub fn make_stagehand_mixer_heartbeat(vcdj: &Device) -> Result<Vec<u8>> {
     let mut p = Vec::with_capacity(40);
     p.extend_from_slice(&PROLINK_HEADER); // 0-9: magic
     p.push(0x3a); // 10: type 0x3a (mixer keep-alive)
     p.extend_from_slice(&build_unicast_name(&vcdj.name)); // 11-29: name (19 bytes)
-    p.extend_from_slice(&[0x21, 0x02, 0x00, 0xfe, 0x00, 0x04, 0x00, 0x1c, 0x00, 0x00]); // 30-39: constant trailer
-    p
+                                                          // 30-39: trailer; 33 is the device number, encoded below
+    p.extend_from_slice(&[0x21, 0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x1c, 0x00, 0x00]);
+    encode_stagehand_number(&mut p, 33, vcdj.id, &vcdj.mac_addr)?;
+    Ok(p)
 }
 
 /// Build the Stagehand player keep-alive (`0x68`, 36 bytes).
 ///
 /// Verified byte-for-byte against the real iOS Stagehand app unicasting to a
 /// CDJ-3000 at ~2-4 Hz. Body (offsets 30-35) is `03 01 00 3a 00 00`: `0x03`
-/// persona/channel, `0x01` device subkind, `0x00` flag, `0x3a` Stagehand
-/// model-code stamp, two reserved bytes. Constant across every observed
-/// sample.
+/// persona/channel, `0x01` device subkind, `0x00` flag, `0x3a` the sender's
+/// device number (sent plain, which a player takes as it is), two reserved
+/// bytes. Constant across every observed sample.
 pub fn make_stagehand_player_heartbeat(vcdj: &Device) -> Vec<u8> {
     let mut p = Vec::with_capacity(36);
     p.extend_from_slice(&PROLINK_HEADER); // 0-9: magic
     p.push(0x68); // 10: type 0x68 (player keep-alive)
     p.extend_from_slice(&build_unicast_name(&vcdj.name)); // 11-29: name (19 bytes)
-    p.extend_from_slice(&[0x03, 0x01, 0x00, 0x3a, 0x00, 0x00]); // 30-35: constant body
+    p.extend_from_slice(&[0x03, 0x01, 0x00, vcdj.id, 0x00, 0x00]); // 30-35: body; 33 is the device number
     p
 }
 
@@ -134,7 +140,13 @@ impl StagehandHeartbeat {
             }
 
             let packet = match device.device_type {
-                DeviceType::Mixer => make_stagehand_mixer_heartbeat(&vcdj),
+                DeviceType::Mixer => match make_stagehand_mixer_heartbeat(&vcdj) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        inner.logger.debug(&format!("Stagehand heartbeat to {} not sent: {e}", device.name));
+                        continue;
+                    }
+                },
                 DeviceType::Cdj => make_stagehand_player_heartbeat(&vcdj),
                 // Rekordbox / other Stagehand peers are not heartbeat targets.
                 _ => continue,
@@ -165,27 +177,58 @@ impl Drop for Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::virtualcdj::stagehand::decode_stagehand_number;
     use std::net::Ipv4Addr;
 
+    /// The iPad's MAC is not known, only that the last three bytes of it sum
+    /// to 0x36 (mod 128): with that, the captured mixer frame's `fe` is the
+    /// number 0x3a.
+    const STAGEHAND_MAC: [u8; 6] = [0xc8, 0x3d, 0xfc, 0x10, 0x12, 0x14];
+
     fn stagehand() -> Device {
-        Device::new("Stagehand", 154, DeviceType::Stagehand, [0xc8, 0x3d, 0xfc, 1, 2, 3], Ipv4Addr::new(10, 0, 0, 9))
+        Device::new("Stagehand", 0x3a, DeviceType::Stagehand, STAGEHAND_MAC, Ipv4Addr::new(192, 168, 1, 130))
     }
 
     #[test]
-    fn mixer_heartbeat_is_40_bytes_with_constant_trailer() {
-        let p = make_stagehand_mixer_heartbeat(&stagehand());
+    fn mixer_heartbeat_is_the_captured_40_bytes() {
+        let p = make_stagehand_mixer_heartbeat(&stagehand()).unwrap();
         assert_eq!(p.len(), 40);
         assert_eq!(p[10], 0x3a);
         assert_eq!(&p[11..20], b"Stagehand");
+        assert_eq!(&p[20..30], &[0; 10]);
         assert_eq!(&p[30..40], &[0x21, 0x02, 0x00, 0xfe, 0x00, 0x04, 0x00, 0x1c, 0x00, 0x00]);
     }
 
     #[test]
-    fn player_heartbeat_is_36_bytes() {
+    fn carries_the_sender_number_in_byte_33_encoded() {
+        let vcdj = stagehand();
+        let packet = make_stagehand_mixer_heartbeat(&vcdj).unwrap();
+        assert_eq!(packet[33], 0xfe);
+        assert_eq!(decode_stagehand_number(&packet, 33, &vcdj.mac_addr), 0x3a);
+
+        // another name changes the checksum, so the byte; the number does not
+        let named = make_stagehand_mixer_heartbeat(&Device { name: "Booth".into(), ..vcdj.clone() }).unwrap();
+        assert_ne!(named[33], 0xfe);
+        assert_eq!(decode_stagehand_number(&named, 33, &vcdj.mac_addr), 0x3a);
+    }
+
+    #[test]
+    fn player_heartbeat_carries_the_sender_number_plain_in_byte_33() {
         let p = make_stagehand_player_heartbeat(&stagehand());
         assert_eq!(p.len(), 36);
         assert_eq!(p[10], 0x68);
         assert_eq!(&p[30..36], &[0x03, 0x01, 0x00, 0x3a, 0x00, 0x00]);
+        assert_eq!(make_stagehand_player_heartbeat(&Device { id: 0x37, ..stagehand() })[33], 0x37);
+    }
+
+    #[test]
+    fn truncates_an_over_long_name_to_the_19_byte_field_without_overrunning() {
+        let long = make_stagehand_mixer_heartbeat(&Device { name: "A".repeat(40), ..stagehand() }).unwrap();
+        assert_eq!(long.len(), 40);
+        // Trailer still lands at offset 30; byte 33 is the encoded number.
+        assert_eq!(&long[30..33], &[0x21, 0x02, 0x00]);
+        assert_eq!(&long[34..], &[0x00, 0x04, 0x00, 0x1c, 0x00, 0x00]);
+        assert_eq!(decode_stagehand_number(&long, 33, &STAGEHAND_MAC), 0x3a);
     }
 
     #[test]
