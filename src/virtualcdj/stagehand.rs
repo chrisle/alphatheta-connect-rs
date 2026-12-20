@@ -355,7 +355,15 @@ mod tests {
         assert_eq!(STAGEHAND_MIN_DEVICE_ID, 0x36);
         assert_eq!(STAGEHAND_MAX_DEVICE_ID, 0x3f);
         assert_eq!(get_virtual_stagehand(&iface(), None, None, None).id, STAGEHAND_DEVICE_ID);
-        let d = get_virtual_stagehand(&iface(), Some(0x37), Some("Stagehand-Test"), None);
+    }
+
+    #[test]
+    fn virtual_stagehand_takes_the_given_identity() {
+        let mac = [0xc8, 0x3d, 0xfc, 0xaa, 0xbb, 0xcc];
+        let d = get_virtual_stagehand(&iface(), Some(0x37), Some("Stagehand-Test"), Some(mac));
+        assert_eq!(d.device_type, DeviceType::Stagehand);
+        assert_eq!(d.mac_addr, mac);
+        assert_eq!(d.ip, iface().address);
         assert_eq!(d.id, 0x37);
         assert_eq!(d.name, "Stagehand-Test");
     }
