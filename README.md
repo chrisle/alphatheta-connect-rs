@@ -104,13 +104,14 @@ toolchain and `perl` are needed to build the crate.
 
 ## Staying in sync
 
-`UPSTREAM_COMMIT` records the upstream `main` commit this port matches. The
-`sync-upstream` workflow (on a schedule, or immediately on a
-`repository_dispatch` from upstream) ports any newer upstream commits with a
-Claude agent and gates the result with `cargo build` / `test` / `clippy`. A
-port that passes is merged into `main`; one that fails is left as a
-"[needs attention]" pull request. The agent and its skill are not part of this repository;
-they are installed on the runner host with `scripts/install-agent.sh`.
+A push to TypeScript `main` sends a signed GitHub webhook to Hatchet. The
+[port worker](scripts/hatchet/README.md) compares the new tip with
+`UPSTREAM_COMMIT`, ports the changes with Claude and opens a pull request.
+It merges after the Rust checks and an RBXport compatibility check pass.
+A failed check leaves a `[needs attention]` pull request for review.
+
+The worker runs on events and manual requests only. Use a manual run to
+catch up after a missed delivery.
 
 ## Thanks To
 

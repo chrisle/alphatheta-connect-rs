@@ -1,0 +1,21 @@
+{
+  "name": "alphatheta-port-worker",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.17.1",
+  "scripts": {
+    "worker": "node src/worker.ts",
+    "setup-webhook": "node src/setup-webhook.ts",
+    "manual": "node src/manual.ts",
+    "plan": "node src/plan.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test 'test/*.test.ts'"
+  },
+  "dependencies": {
+    "@hatchet-dev/typescript-sdk": "^1.51.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2"
+  }
+}

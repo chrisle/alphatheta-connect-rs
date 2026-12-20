@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installs the porting agent and skill from this checkout's (git-ignored)
 # .claude/ directory into the runner host's user-level Claude configuration,
-# where the sync-upstream workflow expects them.
+# where the Hatchet worker expects them.
 #
 # Usage: scripts/install-agent.sh [user@host ...]   (default: agent-runner)
 set -euo pipefail
