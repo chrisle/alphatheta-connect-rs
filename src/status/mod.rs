@@ -5,6 +5,7 @@ pub mod position;
 pub mod types;
 pub mod utils;
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,10 +13,12 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::constants::STATUS_PORT;
+use crate::devices::DeviceManager;
 use crate::emitter::{Emitter, Listener};
 use crate::status::types::{MixerState, OnAirStatus, State};
 use crate::types::{Device, MediaSlot, MediaSlotInfo};
 use crate::utils::udp::{Datagram, UdpFeed};
+use crate::virtualcdj::stagehand::restore_sender_number;
 use crate::{Error, Result};
 
 pub use media::make_media_slot_request;
@@ -41,6 +44,10 @@ struct Inner {
     /// active. Only true when the network was brought online in 'stagehand'
     /// mode.
     stagehand_mode: bool,
+    /// The devices announced on the link. In Stagehand mode a player's
+    /// packets carry its number behind a checksum of its MAC, which is looked
+    /// up here.
+    device_manager: Option<DeviceManager>,
 }
 
 /// The status emitter will report every time a device status is received.
@@ -67,7 +74,11 @@ impl StatusEmitter {
     /// before Stagehand was added — the 0x39 layout is reverse-engineered
     /// from a DJM-A9 and must not be applied to other mixers (e.g. XDJ-AZ)
     /// that were never captured.
-    pub fn new(status_feed: Arc<UdpFeed>, stagehand_mode: bool) -> Self {
+    ///
+    /// `device_manager` lets Stagehand mode restore the sender's device
+    /// number in a status packet, which players send hidden behind a
+    /// checksum.
+    pub fn new(status_feed: Arc<UdpFeed>, stagehand_mode: bool, device_manager: Option<DeviceManager>) -> Self {
         let inner = Arc::new(Inner {
             status: Emitter::new(),
             media_slot: Emitter::new(),
@@ -75,6 +86,7 @@ impl StatusEmitter {
             mixer_state: Emitter::new(),
             media_slot_query_lock: Mutex::new(()),
             stagehand_mode,
+            device_manager,
         });
 
         let feed_task = {
@@ -140,7 +152,11 @@ impl StatusEmitter {
     }
 
     fn handle_status(inner: &Inner, datagram: &Datagram) {
-        let message: &[u8] = &datagram.data;
+        let message = match (&inner.device_manager, inner.stagehand_mode) {
+            (Some(dm), true) => restore_sender_number(&datagram.data, Some(datagram.src_ipv4()), &dm.devices()),
+            _ => Cow::Borrowed(&datagram.data[..]),
+        };
+        let message: &[u8] = &message;
 
         // Stagehand mixer state (type 0x39). Only parsed in Stagehand mode —
         // the layout is DJM-A9-specific and applying it to other mixers
@@ -154,29 +170,15 @@ impl StatusEmitter {
             }
         }
 
-        match status_from_packet(message) {
-            Ok(Some(status)) => {
-                inner.status.emit(status);
-                return;
-            }
-            Ok(None) => {}
-            Err(e) => {
-                tracing::trace!(target: "alphatheta_connect", "ignoring status packet: {e}");
-                return;
-            }
+        if let Ok(Some(status)) = status_from_packet(message) {
+            inner.status.emit(status);
+            return;
         }
 
         // Media slot status is also reported on this socket
-        match media_slot_from_packet(message) {
-            Ok(Some(media_slot)) => {
-                inner.media_slot.emit(media_slot);
-                return;
-            }
-            Ok(None) => {}
-            Err(e) => {
-                tracing::trace!(target: "alphatheta_connect", "ignoring media slot packet: {e}");
-                return;
-            }
+        if let Ok(Some(media_slot)) = media_slot_from_packet(message) {
+            inner.media_slot.emit(media_slot);
+            return;
         }
 
         // On-air status from mixer is also reported on this socket
@@ -217,6 +219,96 @@ impl StatusEmitter {
         match tokio::time::timeout(MEDIA_SLOT_TIMEOUT, wait).await {
             Ok(r) => r,
             Err(_) => Err(Error::Timeout(format!("Timeout waiting for media slot response from device {device_id}"))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The Pro DJ Link ports are ordinary UDP ports, and other software on
+    //! the network can send anything to them. Datagrams that are not ours, or
+    //! that are cut short, must be dropped without emitting anything.
+
+    use super::*;
+    use crate::constants::PROLINK_HEADER;
+    use crate::devices::DeviceManagerConfig;
+    use crate::emitter::Emitter;
+    use crate::virtualcdj::stagehand::encode_stagehand_number;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    const STATUS: &[u8] = include_bytes!("../../tests/data/status-simple.dat");
+    const MEDIA_SLOT: &[u8] = include_bytes!("../../tests/data/media-slot-usb.dat");
+
+    /// Datagrams that are not Pro DJ Link packets. The last two are long
+    /// enough to reach the Stagehand parsers and carry their type bytes at
+    /// offset 0x0a.
+    pub(crate) fn foreign_datagrams() -> Vec<Vec<u8>> {
+        let mut shifted = vec![0x00];
+        shifted.extend_from_slice(&PROLINK_HEADER);
+        shifted.push(0x06);
+        vec![
+            vec![],
+            vec![0xde, 0xad, 0xbe, 0xef],
+            b"not a prolink packet".to_vec(),
+            shifted,
+            vec![0x39; 0x300],
+            vec![0x58; 0x300],
+        ]
+    }
+
+    pub(crate) fn from(ip: Ipv4Addr) -> SocketAddr {
+        SocketAddr::new(ip.into(), 50002)
+    }
+
+    #[tokio::test]
+    async fn ignores_datagrams_that_are_not_status_packets() {
+        for stagehand_mode in [false, true] {
+            let feed = Arc::new(UdpFeed::bind(0).await.unwrap());
+            let emitter = StatusEmitter::new(Arc::clone(&feed), stagehand_mode, None);
+            let mut status = emitter.status().subscribe();
+            let mut media = emitter.media_slot().subscribe();
+            let mut on_air = emitter.on_air().subscribe();
+            let mut mixer = emitter.mixer_state().subscribe();
+
+            let mut packets = foreign_datagrams();
+            packets.extend((0..0xcc).map(|n| STATUS[..n].to_vec()));
+            packets.extend((0..MEDIA_SLOT.len()).map(|n| MEDIA_SLOT[..n].to_vec()));
+            for p in packets {
+                feed.packets().emit(Datagram::new(p, from(Ipv4Addr::LOCALHOST)));
+            }
+
+            // The listener is still attached and still reports real status
+            feed.packets().emit(Datagram::new(STATUS.to_vec(), from(Ipv4Addr::LOCALHOST)));
+            let first = tokio::time::timeout(Duration::from_secs(1), status.recv()).await.unwrap().unwrap();
+            assert_eq!(first.packet_num, 74108);
+            assert!(matches!(status.try_recv(), Err(TryRecvError::Empty)));
+            assert!(matches!(media.try_recv(), Err(TryRecvError::Empty)));
+            assert!(matches!(on_air.try_recv(), Err(TryRecvError::Empty)));
+            assert!(matches!(mixer.try_recv(), Err(TryRecvError::Empty)));
+        }
+    }
+
+    /// A player sends a Stagehand its own number in byte 33 hidden behind a
+    /// checksum of the packet and the MAC it announced; the status parser
+    /// reads the number from there.
+    #[tokio::test]
+    async fn reports_the_right_player_in_stagehand_mode_only() {
+        let announce: Emitter<Datagram> = Emitter::new();
+        let dm = DeviceManager::new(&announce, Some(DeviceManagerConfig::default()));
+        dm.handle_packet(include_bytes!("../../tests/data/announce-cdj-2.dat"));
+        let player = dm.device(2).unwrap();
+
+        let mut hidden = STATUS.to_vec();
+        encode_stagehand_number(&mut hidden, 33, player.id, &player.mac_addr).unwrap();
+
+        for (stagehand_mode, want) in [(true, 2), (false, hidden[33])] {
+            let feed = Arc::new(UdpFeed::bind(0).await.unwrap());
+            let emitter = StatusEmitter::new(Arc::clone(&feed), stagehand_mode, Some(dm.clone()));
+            let mut status = emitter.status().subscribe();
+            feed.packets().emit(Datagram::new(hidden.clone(), from(player.ip)));
+            let s = tokio::time::timeout(Duration::from_secs(1), status.recv()).await.unwrap().unwrap();
+            assert_eq!(s.device_id, want, "stagehand mode {stagehand_mode}");
         }
     }
 }

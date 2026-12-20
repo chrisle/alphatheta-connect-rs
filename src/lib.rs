@@ -50,18 +50,25 @@ pub mod mixstatus;
 pub mod network;
 pub mod nfs;
 pub mod passive;
+pub mod remote;
 pub mod remotedb;
 pub mod status;
 pub mod types;
 pub mod utils;
 pub mod virtualcdj;
 
+pub use control::{Control, LoadSource, StagehandKey};
 pub use emitter::{Emitter, Listener};
 pub use entities::*;
 pub use error::{Error, Result};
 pub use logger::{Logger, NoopLogger, SharedLogger, TracingLogger};
 pub use mixstatus::{MixstatusConfig, MixstatusProcessor};
 pub use network::{bring_online, bring_online_stagehand, ConnectMethod, NetworkConfig, ProlinkNetwork};
+#[cfg(feature = "remote")]
+pub use remote::hue::*;
+#[cfg(feature = "remote")]
+pub use remote::server::{create_server as create_remote_server, RemoteServer, ServerOptions};
+pub use remote::{Player, Remote, RemoteError, RemoteOptions, TransportOp};
 pub use status::position::PositionEmitter;
 pub use types::*;
 

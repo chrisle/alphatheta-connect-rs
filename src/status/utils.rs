@@ -9,7 +9,7 @@ use crate::status::types::{
 };
 use crate::types::{MediaColor, MediaSlot, MediaSlotInfo, TrackType};
 use crate::utils::{parse_date, string_from_nul_padded};
-use crate::{Error, Result};
+use crate::Result;
 
 const MAX_INT32: u32 = u32::MAX;
 const MAX_INT16: u16 = u16::MAX;
@@ -31,20 +31,21 @@ fn u64_be(p: &[u8], at: usize) -> u64 {
 
 /// Parse a CDJ status packet.
 ///
-/// Returns `Ok(None)` for prolink packets that are too short to be a status
-/// packet (rekordbox sends some short status packets that we can just
-/// ignore), and an error when the packet does not carry the prolink header.
+/// Returns `Ok(None)` for anything that is not a complete status packet:
+/// datagrams without the prolink header (the status port is an ordinary UDP
+/// port that other software on the network can send to) and short packets
+/// (rekordbox sends some that we can just ignore). It never fails; the
+/// `Result` is kept so existing callers do not break.
 pub fn status_from_packet(packet: &[u8]) -> Result<Option<State>> {
+    // The status port is an ordinary UDP port that other software on the
+    // network can send to, so a datagram that is not ours is ignored rather
+    // than thrown.
     if !has_prolink_header(packet) {
-        return Err(Error::protocol("CDJ status packet does not start with the expected header"));
-    }
-
-    // Rekordbox sends some short status packets that we can just ignore.
-    if packet.len() < 0xc8 {
         return Ok(None);
     }
 
-    // packetNum is read at 0xc8..0xcc, which the length check does not cover.
+    // Rekordbox sends some short status packets that we can just ignore. The
+    // packet counter at 0xc8 is the last field every status packet carries.
     if packet.len() < 0xcc {
         return Ok(None);
     }
@@ -88,8 +89,8 @@ pub fn status_from_packet(packet: &[u8]) -> Result<Option<State>> {
         beats_until_cue,
         beat,
         // Player-type / capability byte (dysentery's "nx"). Guarded because the
-        // length check above only guarantees 0xcc; older/short packets may not
-        // reach 0xcc, in which case the field reads as 0 (version-gated to 0
+        // length check above only guarantees 0xcc; older/short packets may end
+        // there, in which case the field reads as 0 (version-gated to 0
         // anyway).
         device_type: if packet.len() > 0xcc { packet[0xcc] } else { 0 },
         packet_num: u32_be(packet, 0xc8),
@@ -98,19 +99,22 @@ pub fn status_from_packet(packet: &[u8]) -> Result<Option<State>> {
 
 /// Parse a media slot info packet (type 0x06 on the status socket).
 ///
-/// Returns `Ok(None)` for other packet types and an error when the packet does
-/// not carry the prolink header.
+/// Returns `Ok(None)` for other packet types, foreign datagrams and truncated
+/// packets. It never fails; the `Result` is kept so existing callers do not
+/// break.
 pub fn media_slot_from_packet(packet: &[u8]) -> Result<Option<MediaSlotInfo>> {
     if !has_prolink_header(packet) {
-        return Err(Error::protocol("CDJ media slot packet does not start with the expected header"));
+        return Ok(None);
     }
 
     if packet.get(0x0a) != Some(&0x06) {
         return Ok(None);
     }
 
+    // A media response runs through the free-bytes field, which ends at 0xc0;
+    // a shorter packet is truncated.
     if packet.len() < 0xc0 {
-        return Err(Error::protocol(format!("CDJ media slot packet too short: {} bytes", packet.len())));
+        return Ok(None);
     }
 
     let name = string_from_nul_padded(&packet[0x2c..0x2c + 40]);
@@ -153,12 +157,15 @@ pub fn position_from_packet(packet: &[u8]) -> Option<PositionState> {
         return None;
     }
 
-    // Check if this is a position packet (subtype 0x00)
-    if packet.get(0x20) != Some(&0x00) {
+    // Absolute-position packets use protocol kind 0x0b on UDP port 50001.
+    // Beat packets use kind 0x28 and share subtype 0x00, so checking the
+    // subtype alone would misread beat timing bytes as position fields.
+    if packet.get(0x0a) != Some(&0x0b) || packet.get(0x20) != Some(&0x00) {
         return None;
     }
 
-    // Check minimum length for position packet
+    // Check minimum length for position packet. The length comes first: a
+    // packet too short to hold lenr would make the read below fail.
     if packet.len() < 0x34 {
         return None;
     }
@@ -191,7 +198,13 @@ pub fn position_from_packet(packet: &[u8]) -> Option<PositionState> {
 /// - 4-channel: subtype 0x00, length 0x0009 (9 data bytes: F1 F2 F3 F4 00 00 00 00 00)
 /// - 6-channel: subtype 0x03, length 0x0011 (17 data bytes: F1 F2 F3 F4 00 00 00 00 00 F5 F6 00 30 00 00 00 00 00)
 pub fn on_air_from_packet(packet: &[u8]) -> Option<OnAirStatus> {
-    if !has_prolink_header(packet) || packet.len() < 0x24 {
+    if !has_prolink_header(packet) {
+        return None;
+    }
+
+    // Both variants are at least 0x2e bytes long; a shorter packet may not even
+    // hold lenr.
+    if packet.len() < 0x2e {
         return None;
     }
 
@@ -316,8 +329,41 @@ mod tests {
     }
 
     #[test]
-    fn status_rejects_non_prolink() {
-        assert!(status_from_packet(&[]).is_err());
+    fn status_ignores_packets_without_the_prolink_header() {
+        assert!(status_from_packet(&[]).unwrap().is_none());
+        assert!(status_from_packet(&[0xff; 0x11c]).unwrap().is_none());
+    }
+
+    #[test]
+    fn status_ignores_packets_that_end_before_the_packet_counter() {
+        let packet = include_bytes!("../../tests/data/status-simple.dat");
+        for length in 0..packet.len() {
+            let parsed = status_from_packet(&packet[..length]).unwrap();
+            if length < 0xcc {
+                assert!(parsed.is_none(), "length {length}");
+            }
+        }
+    }
+
+    #[test]
+    fn media_slot_ignores_truncated_packets() {
+        let packet = include_bytes!("../../tests/data/media-slot-usb.dat");
+        for length in 0..packet.len() {
+            assert!(media_slot_from_packet(&packet[..length]).unwrap().is_none(), "length {length}");
+        }
+    }
+
+    #[test]
+    fn on_air_ignores_any_truncated_packet() {
+        let mut p = with_header(0x36);
+        p[0x0a] = 0x06;
+        p[0x20] = 0x03;
+        p[0x21] = 0x21;
+        p[0x22..0x24].copy_from_slice(&0x0011u16.to_be_bytes());
+        for length in 0..p.len() {
+            assert!(on_air_from_packet(&p[..length]).is_none(), "length {length}");
+        }
+        assert!(on_air_from_packet(&p).is_some());
     }
 
     #[test]
@@ -370,7 +416,8 @@ mod tests {
         let mut p = PROLINK_HEADER.to_vec();
         p.push(0x05);
         assert!(media_slot_from_packet(&p).unwrap().is_none());
-        assert!(media_slot_from_packet(&[]).is_err());
+        assert!(media_slot_from_packet(&[]).unwrap().is_none());
+        assert!(media_slot_from_packet(&[0xff; 0xc0]).unwrap().is_none());
     }
 
     #[test]
@@ -480,12 +527,19 @@ mod tests {
         assert!(s.channel(5) && !s.channel(6));
     }
 
+    fn position_packet() -> Vec<u8> {
+        let mut p = with_header(0x40);
+        p[0x0a] = 0x0b;
+        p[0x20] = 0x00;
+        p[0x21] = 3;
+        p[0x22..0x24].copy_from_slice(&0x0038u16.to_be_bytes());
+        p
+    }
+
     #[test]
     fn position_parses() {
-        let mut p = with_header(0x34);
-        p[0x20] = 0x00;
+        let mut p = position_packet();
         p[0x21] = 2;
-        p[0x22..0x24].copy_from_slice(&0x0c_u16.to_be_bytes());
         p[0x24..0x28].copy_from_slice(&300u32.to_be_bytes());
         p[0x28..0x2c].copy_from_slice(&12345u32.to_be_bytes());
         p[0x2c..0x30].copy_from_slice(&(-6400i32).to_be_bytes());
@@ -499,5 +553,36 @@ mod tests {
 
         p[0x30..0x34].copy_from_slice(&0xffff_ffffu32.to_be_bytes());
         assert_eq!(position_from_packet(&p).unwrap().bpm, None);
+    }
+
+    #[test]
+    fn position_ignores_a_beat_packet_with_the_same_subtype_and_enough_position_data() {
+        let mut p = position_packet();
+        p[0x0a] = 0x28;
+        p[0x24..0x28].copy_from_slice(&469u32.to_be_bytes());
+        p[0x28..0x2c].copy_from_slice(&938u32.to_be_bytes());
+        assert!(position_from_packet(&p).is_none());
+    }
+
+    #[test]
+    fn position_rejects_wrong_subtype_short_packets_and_short_payloads() {
+        let mut p = position_packet();
+        p[0x20] = 0x02;
+        assert!(position_from_packet(&p).is_none());
+
+        assert!(position_from_packet(&position_packet()[..0x33]).is_none());
+
+        let mut p = position_packet();
+        p[0x22..0x24].copy_from_slice(&5u16.to_be_bytes());
+        assert!(position_from_packet(&p).is_none());
+    }
+
+    #[test]
+    fn position_ignores_any_truncated_packet() {
+        let p = position_packet();
+        for length in 0..0x34 {
+            assert!(position_from_packet(&p[..length]).is_none(), "length {length}");
+        }
+        assert!(position_from_packet(&p).is_some());
     }
 }

@@ -54,6 +54,10 @@ pub enum Error {
     #[error("unsupported: {0}")]
     Unsupported(String),
 
+    /// The remote (or its Hue bridge) could not do what was asked.
+    #[error(transparent)]
+    Remote(crate::remote::RemoteError),
+
     /// Anything else, with a message.
     #[error("{0}")]
     Other(String),

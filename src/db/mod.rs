@@ -104,7 +104,7 @@ impl Database {
         };
 
         match Self::track_lookup_strategy(&device, opts.track_type) {
-            LookupStrategy::Remote => get_metadata::via_remote(&self.remote, &opts).await,
+            LookupStrategy::Remote => get_metadata::via_remote(&self.remote, &opts, self.logger.as_ref()).await,
             LookupStrategy::Local => {
                 let local = get_metadata::via_local(&self.local, &device, &opts).await?;
 
@@ -154,7 +154,7 @@ impl Database {
     /// lookup. A failure here is logged rather than raised, so a field report
     /// says what actually went wrong.
     async fn metadata_via_remote_fallback(&self, opts: &get_metadata::Options) -> Option<Track> {
-        match get_metadata::via_remote(&self.remote, opts).await {
+        match get_metadata::via_remote(&self.remote, opts, self.logger.as_ref()).await {
             Ok(Some(track)) => {
                 self.logger.info(&format!("Remote fallback recovered track {} from device {}", opts.track_id, opts.device_id));
                 Some(track)

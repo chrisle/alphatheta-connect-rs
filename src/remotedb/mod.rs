@@ -68,7 +68,11 @@ pub struct LookupDescriptor {
 /// Queries the remote device for the port that the remote database server is
 /// listening on for requests.
 pub async fn get_remote_db_server_port(device_ip: Ipv4Addr) -> Result<u16> {
-    let addr = SocketAddr::V4(SocketAddrV4::new(device_ip, REMOTEDB_SERVER_QUERY_PORT));
+    query_db_server_port(device_ip, REMOTEDB_SERVER_QUERY_PORT).await
+}
+
+async fn query_db_server_port(device_ip: Ipv4Addr, query_port: u16) -> Result<u16> {
+    let addr = SocketAddr::V4(SocketAddrV4::new(device_ip, query_port));
     let mut conn = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await??;
 
     // Magic request packet asking the device to report its remoteDB port
@@ -114,6 +118,26 @@ impl Connection {
     pub async fn read_message(&self, expect: MessageType) -> Result<Message> {
         let mut socket = self.socket.lock().await;
         Message::from_stream(&mut *socket, expect).await
+    }
+
+    /// False once the device has closed its end of the connection or the
+    /// socket has failed. Every write after that would fail.
+    ///
+    /// Looks at the socket without reading from it: a pending end-of-stream
+    /// or a socket error means the connection is gone, while unread data or
+    /// nothing at all means it is still open.
+    pub async fn is_open(&self) -> bool {
+        let socket = self.socket.lock().await;
+        let sock = socket2::SockRef::from(&*socket);
+        if matches!(sock.take_error(), Ok(Some(_)) | Err(_)) {
+            return false;
+        }
+        let mut probe = [std::mem::MaybeUninit::<u8>::uninit(); 1];
+        match sock.peek(&mut probe) {
+            Ok(0) => false,
+            Ok(_) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
+        }
     }
 
     pub async fn close(&self) {
@@ -171,6 +195,12 @@ impl QueryInterface {
     query_method!(
         /// Lookup track metadata from rekordbox and coerce it into a Track entity.
         get_metadata -> Track
+    );
+    query_method!(
+        /// [`get_metadata`](Self::get_metadata), with everything the player
+        /// sent back, for callers that need to explain a lookup that produced
+        /// no title or artist.
+        get_metadata_with_response -> (Track, queries::MetadataResponse)
     );
     query_method!(
         /// Lookup generic metadata for an unanalyzed track.
@@ -238,6 +268,9 @@ struct RemoteInner {
     /// outside 1-6. Disabled only by protocol probes that need to observe how
     /// a device treats the raw announced ID.
     pick_query_id: bool,
+    /// Where a device answers which port its database listens on:
+    /// [`REMOTEDB_SERVER_QUERY_PORT`], except in tests.
+    query_port: u16,
 }
 
 /// Service that maintains remote database connections with devices on the
@@ -262,6 +295,7 @@ impl RemoteDatabase {
                 connections: std::sync::Mutex::new(HashMap::new()),
                 device_locks: std::sync::Mutex::new(HashMap::new()),
                 pick_query_id,
+                query_port: REMOTEDB_SERVER_QUERY_PORT,
             }),
         }
     }
@@ -300,7 +334,7 @@ impl RemoteDatabase {
 
     /// Open a connection to the specified device for querying.
     pub async fn connect_to_device(&self, device: &Device) -> Result<()> {
-        let db_port = get_remote_db_server_port(device.ip).await?;
+        let db_port = query_db_server_port(device.ip, self.inner.query_port).await?;
 
         let addr = SocketAddr::V4(SocketAddrV4::new(device.ip, db_port));
         // A connection timeout prevents hanging forever
@@ -352,9 +386,16 @@ impl RemoteDatabase {
         };
 
         let goodbye = Message::with_transaction(0xffff_fffe, control_request::DISCONNECT, vec![]);
-        let write = conn.write_message(goodbye).await;
+
+        // The goodbye is a courtesy. A device that has already closed the
+        // connection can't receive it, and its socket still has to be
+        // released.
+        if let Err(e) = conn.write_message(goodbye).await {
+            tracing::debug!(target: "alphatheta_connect", "remotedb goodbye to device {} failed: {e}", device.id);
+        }
+
         conn.close().await;
-        write
+        Ok(())
     }
 
     /// Gets the remote database query interface for the given device.
@@ -371,7 +412,19 @@ impl RemoteDatabase {
         let lock = self.lock_for(device.id);
         let guard = lock.lock().await;
 
-        let existing = self.inner.connections.lock().unwrap_or_else(|e| e.into_inner()).get(&device_id).cloned();
+        let mut existing = self.inner.connections.lock().unwrap_or_else(|e| e.into_inner()).get(&device_id).cloned();
+
+        // A device that closed its end of the connection (it restarted, or it
+        // dropped off the network and came back) would fail every query on
+        // it. Open a new one instead.
+        if let Some((conn, _)) = &existing {
+            if !conn.is_open().await {
+                conn.close().await;
+                self.inner.connections.lock().unwrap_or_else(|e| e.into_inner()).remove(&device_id);
+                existing = None;
+            }
+        }
+
         let (conn, query_id) = match existing {
             Some(c) => c,
             None => {
@@ -402,5 +455,214 @@ impl RemoteDatabase {
     /// next call reconnects).
     pub fn forget(&self, device_id: DeviceId) {
         self.inner.connections.lock().unwrap_or_else(|e| e.into_inner()).remove(&device_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! A real `RemoteDatabase` against a player's remote database served on
+    //! localhost, so a connection the player closes behaves exactly like one
+    //! a real player closes.
+    //!
+    //! In NP3-445 a player closed its end of the connection. Every query
+    //! after that failed with "write after end" until the whole network was
+    //! restarted, and disconnecting from the player failed the same way.
+
+    use super::*;
+    use crate::emitter::Emitter;
+    use crate::types::shared_device;
+    use crate::utils::udp::Datagram;
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    /// One connection as the player sees it.
+    struct PlayerConnection {
+        /// Everything the client sent after the handshake.
+        received: Arc<std::sync::Mutex<Vec<u8>>>,
+        /// Set once the client has closed its end.
+        closed: Arc<Notify>,
+        is_closed: Arc<std::sync::atomic::AtomicBool>,
+        /// Closes the player's end.
+        hang_up: Arc<Notify>,
+    }
+
+    /// The remote database of a single player. It tells the client which
+    /// port the database listens on, answers the handshake, and keeps
+    /// whatever the client sends after that.
+    struct FakePlayer {
+        query_port: u16,
+        connections: Arc<std::sync::Mutex<Vec<PlayerConnection>>>,
+    }
+
+    impl FakePlayer {
+        async fn start() -> Self {
+            let db = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let db_port = db.local_addr().unwrap().port();
+            let query = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let query_port = query.local_addr().unwrap().port();
+
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = query.accept().await {
+                    let mut buf = [0u8; 64];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket.write_all(&db_port.to_be_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+
+            let connections = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let conns = Arc::clone(&connections);
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = db.accept().await {
+                    let conn = PlayerConnection {
+                        received: Arc::default(),
+                        closed: Arc::new(Notify::new()),
+                        is_closed: Arc::default(),
+                        hang_up: Arc::new(Notify::new()),
+                    };
+                    let (received, closed, is_closed, hang_up) = (
+                        Arc::clone(&conn.received),
+                        Arc::clone(&conn.closed),
+                        Arc::clone(&conn.is_closed),
+                        Arc::clone(&conn.hang_up),
+                    );
+                    conns.lock().unwrap().push(conn);
+                    tokio::spawn(async move {
+                        // The preamble, which the player answers in kind
+                        let _ = read_field(&mut socket, FieldType::UInt32).await;
+                        let _ = socket.write_all(&Field::UInt32(0x01).to_bytes()).await;
+                        // The client introducing itself
+                        let _ = Message::from_stream(&mut socket, control_request::INTRODUCE).await;
+                        let ok =
+                            Message::with_transaction(0xffff_fffe, response::SUCCESS, vec![Field::UInt32(0), Field::UInt32(0)]);
+                        let _ = socket.write_all(&ok.to_bytes()).await;
+
+                        let mut buf = vec![0u8; 1024];
+                        let mut hung_up = false;
+                        loop {
+                            tokio::select! {
+                                n = socket.read(&mut buf) => match n {
+                                    Ok(n) if n > 0 => received.lock().unwrap().extend_from_slice(&buf[..n]),
+                                    _ => break,
+                                },
+                                _ = hang_up.notified(), if !hung_up => {
+                                    hung_up = true;
+                                    let _ = socket.shutdown().await;
+                                }
+                            }
+                        }
+                        is_closed.store(true, Ordering::SeqCst);
+                        closed.notify_waiters();
+                    });
+                }
+            });
+
+            Self { query_port, connections }
+        }
+
+        fn count(&self) -> usize {
+            self.connections.lock().unwrap().len()
+        }
+
+        /// Closes the player's end of every connection, as a player does
+        /// when it restarts.
+        fn hang_up(&self) {
+            for c in self.connections.lock().unwrap().iter() {
+                c.hang_up.notify_one();
+            }
+        }
+
+        /// Wait until the client has closed connection `i`, then return what
+        /// it sent after the handshake.
+        async fn received_when_closed(&self, i: usize) -> Vec<u8> {
+            let (closed, is_closed, received) = {
+                let conns = self.connections.lock().unwrap();
+                (Arc::clone(&conns[i].closed), Arc::clone(&conns[i].is_closed), Arc::clone(&conns[i].received))
+            };
+            let wait = closed.notified();
+            if !is_closed.load(Ordering::SeqCst) {
+                tokio::time::timeout(Duration::from_secs(2), wait).await.expect("client closed the connection");
+            }
+            let bytes = received.lock().unwrap().clone();
+            bytes
+        }
+    }
+
+    /// The goodbye a client sends. It carries the connection's next
+    /// transaction ID, which is 1 when nothing else was sent on it.
+    fn goodbye(transaction_id: u32) -> Vec<u8> {
+        Message::with_transaction(transaction_id, control_request::DISCONNECT, vec![]).to_bytes()
+    }
+
+    async fn setup() -> (FakePlayer, RemoteDatabase, Device) {
+        let player = FakePlayer::start().await;
+        let announce: Emitter<Datagram> = Emitter::new();
+        let dm = DeviceManager::new(&announce, None);
+        // A CDJ-2000nexus, number 2, announced from localhost.
+        let mut packet = include_bytes!("../../tests/data/announce-cdj-2.dat").to_vec();
+        packet[0x2c..0x30].copy_from_slice(&[127, 0, 0, 1]);
+        dm.handle_packet(&packet);
+        let device = dm.device(2).expect("announced");
+
+        let host = shared_device(Device::new("ProLink-Connect", 5, DeviceType::Cdj, [0; 6], Ipv4Addr::LOCALHOST));
+        let mut remotedb = RemoteDatabase::new(dm, host);
+        Arc::get_mut(&mut remotedb.inner).expect("sole handle").query_port = player.query_port;
+        (player, remotedb, device)
+    }
+
+    async fn wait_until_closed_by_player(remotedb: &RemoteDatabase, id: DeviceId) {
+        let conn = remotedb.inner.connections.lock().unwrap().get(&id).map(|(c, _)| Arc::clone(c)).unwrap();
+        for _ in 0..200 {
+            if !conn.is_open().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the client never saw the player hang up");
+    }
+
+    #[tokio::test]
+    async fn reuses_the_connection_to_a_player_while_it_stays_open() {
+        let (player, remotedb, device) = setup().await;
+        remotedb.get(device.id).await.unwrap().unwrap();
+        remotedb.get(device.id).await.unwrap().unwrap();
+        assert_eq!(player.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn opens_a_new_connection_once_the_player_has_closed_the_old_one() {
+        let (player, remotedb, device) = setup().await;
+        remotedb.get(device.id).await.unwrap().unwrap();
+        player.hang_up();
+        wait_until_closed_by_player(&remotedb, device.id).await;
+
+        remotedb.get(device.id).await.unwrap().unwrap();
+        assert_eq!(player.count(), 2);
+
+        // The new connection reaches the player
+        remotedb.disconnect_from_device(&device).await.unwrap();
+        assert_eq!(player.received_when_closed(1).await, goodbye(1));
+    }
+
+    #[tokio::test]
+    async fn disconnects_from_a_player_that_has_already_closed_the_connection() {
+        let (player, remotedb, device) = setup().await;
+        remotedb.get(device.id).await.unwrap().unwrap();
+        player.hang_up();
+        wait_until_closed_by_player(&remotedb, device.id).await;
+
+        remotedb.disconnect_from_device(&device).await.unwrap();
+
+        // Nothing of the old connection is left behind
+        remotedb.get(device.id).await.unwrap().unwrap();
+        assert_eq!(player.count(), 2);
+    }
+
+    #[tokio::test]
+    async fn says_goodbye_to_a_player_before_closing_the_connection() {
+        let (player, remotedb, device) = setup().await;
+        remotedb.get(device.id).await.unwrap().unwrap();
+        remotedb.disconnect_from_device(&device).await.unwrap();
+        assert_eq!(player.received_when_closed(0).await, goodbye(1));
     }
 }

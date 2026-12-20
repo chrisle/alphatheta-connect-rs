@@ -17,8 +17,30 @@ fn id_name<T, F: FnOnce(u32, String) -> T>(item: Option<&Item>, make: F) -> Opti
     })
 }
 
+/// Everything a player sent back for a metadata query, before any of it is
+/// mapped onto a Track. Item types the Track has no field for are dropped by
+/// that mapping, so this is the only place they can still be seen.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MetadataResponse {
+    /// How many items the player said it would send.
+    pub items_available: u32,
+    /// The items it sent, in order.
+    pub items: Vec<Item>,
+}
+
 /// Lookup track metadata from rekordbox and coerce it into a Track entity.
 pub async fn get_metadata(conn: &Connection, d: &LookupDescriptor, track_id: u32) -> Result<Track> {
+    Ok(get_metadata_with_response(conn, d, track_id).await?.0)
+}
+
+/// [`get_metadata`], also returning the player's response as it came back,
+/// for callers that need to explain a lookup that produced no title or
+/// artist.
+pub async fn get_metadata_with_response(
+    conn: &Connection,
+    d: &LookupDescriptor,
+    track_id: u32,
+) -> Result<(Track, MetadataResponse)> {
     let request = Message::new(data_request::GET_METADATA, vec![field_from_descriptor(d), Field::UInt32(track_id)]);
 
     conn.write_message(request).await?;
@@ -33,12 +55,14 @@ pub async fn get_metadata(conn: &Connection, d: &LookupDescriptor, track_id: u32
     let get = |t: ItemType| find_type(&items, t);
 
     // Translate our items into a (partial) Track entity. Streaming tracks may
-    // omit some fields.
+    // omit some fields; native streaming players send the title and artist
+    // together in one item instead.
     let title = get(ItemType::TrackTitle);
+    let streaming_metadata = get(ItemType::StreamingTrackMetadata);
 
-    Ok(Track {
+    let track = Track {
         id: title.map(Item::id).unwrap_or(0),
-        title: title.map(|t| t.title().to_string()).unwrap_or_default(),
+        title: title.or(streaming_metadata).map(|t| t.title().to_string()).unwrap_or_default(),
         duration: get(ItemType::Duration).map(|i| f64::from(i.duration())).unwrap_or(0.0),
         tempo: get(ItemType::Tempo).map(Item::bpm).unwrap_or(0.0),
         comment: get(ItemType::Comment).map(|i| i.comment().to_string()).unwrap_or_default(),
@@ -48,7 +72,9 @@ pub async fn get_metadata(conn: &Connection, d: &LookupDescriptor, track_id: u32
 
         artwork: Some(Artwork { id: title.map(|t| t.artwork_id).unwrap_or(0), path: None }),
         album: id_name(get(ItemType::AlbumTitle), |id, name| Album { id, name }),
-        artist: id_name(get(ItemType::Artist), |id, name| Artist { id, name }),
+        artist: id_name(get(ItemType::Artist), |id, name| Artist { id, name }).or_else(|| {
+            streaming_metadata.filter(|s| !s.artist().is_empty()).map(|s| Artist { id: 0, name: s.artist().to_string() })
+        }),
         genre: id_name(get(ItemType::Genre), |id, name| Genre { id, name }),
         key: id_name(get(ItemType::Key), |id, name| Key { id, name }),
         color: id_name(find_color(&items), |id, name| Color { id, name }),
@@ -64,7 +90,9 @@ pub async fn get_metadata(conn: &Connection, d: &LookupDescriptor, track_id: u32
         cue_and_loops: None,
         waveform_hd: None,
         ..Default::default()
-    })
+    };
+
+    Ok((track, MetadataResponse { items_available, items }))
 }
 
 /// Lookup generic metadata for an unanalyzed track.
@@ -227,7 +255,7 @@ pub async fn get_track_info(conn: &Connection, d: &LookupDescriptor, track_id: u
     let items = render_items(conn, d, items_available).await?;
     find_type(&items, ItemType::Path)
         .map(|p| p.path().to_string())
-        .ok_or_else(|| Error::RemoteDb("track info has no path item".into()))
+        .ok_or_else(|| Error::RemoteDb(format!("Player sent no file path ({items_available} item(s) available)")))
 }
 
 /// The result of a playlist lookup.

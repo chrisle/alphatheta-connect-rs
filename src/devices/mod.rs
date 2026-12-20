@@ -187,13 +187,10 @@ impl DeviceManager {
     }
 
     fn handle_announce(inner: &Arc<Inner>, message: &[u8]) {
-        let device = match device_from_packet(message) {
-            Ok(Some(device)) => device,
-            Ok(None) => return,
-            Err(e) => {
-                tracing::debug!(target: "alphatheta_connect", "ignoring announce packet: {e}");
-                return;
-            }
+        // This runs on every UDP datagram the announce socket receives;
+        // foreign or truncated packets are ignored.
+        let Ok(Some(device)) = device_from_packet(message) else {
+            return;
         };
 
         let (timeout, vcdj_name) = {
@@ -290,6 +287,24 @@ mod tests {
         let device = manager.get_device_ensured(2, Some(Duration::from_secs(1))).await;
         assert_eq!(device.map(|d| d.ip), Some(Ipv4Addr::new(10, 0, 0, 207)));
         let _ = from;
+    }
+
+    #[tokio::test]
+    async fn ignores_datagrams_that_are_not_announce_packets() {
+        let feed: Emitter<Datagram> = Emitter::new();
+        let manager = DeviceManager::new(&feed, None);
+        let announce = announce_packet();
+
+        let mut foreign: Vec<Vec<u8>> = vec![vec![], vec![0xde, 0xad, 0xbe, 0xef], b"not a prolink packet".to_vec()];
+        foreign.extend((0..0x35).map(|n| announce[..n].to_vec()));
+        for p in &foreign {
+            manager.handle_packet(p);
+        }
+        assert!(manager.devices().is_empty());
+
+        // Still tracks real devices
+        manager.handle_packet(&announce);
+        assert_eq!(manager.devices().len(), 1);
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 [package]
 name = "alphatheta-connect"
-version = "0.26.0"
+version = "0.28.5"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -27,11 +27,15 @@ default = []
 # time (libpcap-dev on Debian, Npcap on Windows).
 passive = ["dep:pcap"]
 cli = ["dep:tracing-subscriber"]
+# The remote's REST server and its Hue bridge client (`remote::server`,
+# `remote::hue`).
+remote = ["dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:ureq", "dep:gethostname"]
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util", "fs"] }
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 chrono = { version = "0.4", features = ["serde"] }
 tracing = "0.1"
 sha2 = "0.11"
@@ -43,6 +47,11 @@ socket2 = { version = "0.6", features = ["all"] }
 rusqlite = { version = "0.40", features = ["bundled-sqlcipher-vendored-openssl"] }
 pcap = { version = "2", optional = true }
 tracing-subscriber = { version = "0.3", optional = true, features = ["env-filter"] }
+hyper = { version = "1", optional = true, features = ["server", "http1"] }
+hyper-util = { version = "0.1", optional = true, features = ["tokio"] }
+http-body-util = { version = "0.1", optional = true }
+ureq = { version = "3", optional = true }
+gethostname = { version = "1", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
